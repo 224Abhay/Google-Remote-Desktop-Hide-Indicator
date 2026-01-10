@@ -1,7 +1,4 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using System.IO;
+﻿using System.Runtime.InteropServices;
 using System.ServiceProcess;
 using System.Diagnostics;
 using System.Security.AccessControl;
@@ -14,27 +11,35 @@ class Program
     const int LOAD_LIBRARY_AS_DATAFILE = 0x00000002;
 
     const string SERVICE_NAME = "chromoting";
-    const string HOST_PROCESS = "remoting_native_messaging_host";
+    const string HOST_PROCESS = "remoting_host";
+    const string MESSAGING_HOST_PROCESS = "remoting_native_messaging_host";
+
+    static readonly short TARGET_CX = 145;
+    static readonly short TARGET_CY = 24;
 
     static void Main()
     {
         string dllPath =
             @"C:\Program Files (x86)\Google\Chrome Remote Desktop\CurrentVersion\remoting_core.dll";
 
+        Console.WriteLine("Chrome Remote Desktop Dialog Patcher\n");
+
         if (!File.Exists(dllPath))
         {
-            Console.WriteLine("Chrome Remote Desktop is NOT installed.");
+            Console.WriteLine("Chrome Remote Desktop NOT installed.");
+            Pause();
             return;
         }
 
         Console.WriteLine("Chrome Remote Desktop detected.");
 
+        BackupDll(dllPath);
+
         StopServiceSafe(SERVICE_NAME);
         KillProcessByName(HOST_PROCESS);
+        KillProcessByName(MESSAGING_HOST_PROCESS);
 
-        // Save original ACL
-        FileInfo fileInfo = new FileInfo(dllPath);
-        FileSecurity originalAcl = fileInfo.GetAccessControl();
+        FileSecurity originalAcl = new FileInfo(dllPath).GetAccessControl();
 
         try
         {
@@ -47,37 +52,39 @@ class Program
         }
         finally
         {
-            // Restore ACL
-            fileInfo.SetAccessControl(originalAcl);
+            new FileInfo(dllPath).SetAccessControl(originalAcl);
             Console.WriteLine("Permissions restored.");
-
             StartServiceSafe(SERVICE_NAME);
         }
 
-        Console.WriteLine("Finished.");
+        Console.WriteLine("\nFinished.");
+        Pause();
     }
 
-    // ================= PATCH LOGIC =================
+    // ================= PATCH =================
 
     static void PatchDll(string dllPath)
     {
-        var langs = GetDialogLanguages(dllPath);
+        List<ushort> langs = GetDialogLanguages(dllPath);
+
         if (langs.Count == 0)
         {
-            Console.WriteLine("Dialog not found. Nothing to patch.");
+            Console.WriteLine("Dialog not found.");
             return;
         }
 
+        Console.WriteLine($"Found dialog in {langs.Count} languages.");
+
         IntPtr hUpdate = BeginUpdateResource(dllPath, false);
         if (hUpdate == IntPtr.Zero)
-            throw new Exception("BeginUpdateResource failed");
+            throw new Exception("BeginUpdateResource failed.");
 
         foreach (ushort lang in langs)
         {
-            byte[] data = LoadDialog(dllPath, lang);
-            byte[] patched = PatchSize(data);
+            byte[] original = LoadDialog(dllPath, lang);
+            byte[] patched = PatchDialogSize(original);
 
-            bool ok = UpdateResource(
+            UpdateResource(
                 hUpdate,
                 (IntPtr)RT_DIALOG,
                 (IntPtr)DIALOG_ID,
@@ -85,29 +92,29 @@ class Program
                 patched,
                 patched.Length);
 
-            Console.WriteLine($"Lang {lang}: {(ok ? "OK" : "FAIL")}");
+            Console.WriteLine($"Patched language {lang}");
         }
 
         EndUpdateResource(hUpdate, false);
-        Console.WriteLine("Patch complete.");
+        Console.WriteLine("All languages patched.");
     }
 
-    static byte[] PatchSize(byte[] data)
+    static byte[] PatchDialogSize(byte[] data)
     {
         byte[] copy = (byte[])data.Clone();
 
-        if (BitConverter.ToUInt16(copy, 2) != 0xFFFF)
-            throw new Exception("Not DIALOGEX");
+        // DIALOGEX signature check
+        if (BitConverter.ToUInt16(copy, 0) != 0x0001 ||
+            BitConverter.ToUInt16(copy, 2) != 0xFFFF)
+            throw new Exception("Not a valid DIALOGEX resource.");
 
-        short targetCx = 145;
-        short targetCy = 24;
-
-        for (int i = 0; i < copy.Length - 4; i += 2)
+        // cx/cy are always WORD aligned — scan safely
+        for (int i = 0; i <= copy.Length - 4; i += 2)
         {
             short cx = BitConverter.ToInt16(copy, i);
             short cy = BitConverter.ToInt16(copy, i + 2);
 
-            if (cx == targetCx && cy == targetCy)
+            if (cx == TARGET_CX && cy == TARGET_CY)
             {
                 BitConverter.GetBytes((short)0).CopyTo(copy, i);
                 BitConverter.GetBytes((short)0).CopyTo(copy, i + 2);
@@ -115,32 +122,39 @@ class Program
             }
         }
 
-        throw new Exception("cx/cy not found");
+        throw new Exception("Dialog dimensions not found.");
     }
 
-    // ================= SERVICE / PROCESS =================
+    // ================= SERVICES =================
 
     static void StopServiceSafe(string name)
     {
-        using var sc = new ServiceController(name);
-        if (sc.Status == ServiceControllerStatus.Running ||
-            sc.Status == ServiceControllerStatus.StartPending)
+        try
         {
-            Console.WriteLine("Stopping service...");
-            sc.Stop();
-            sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
+            using var sc = new ServiceController(name);
+            if (sc.Status != ServiceControllerStatus.Stopped)
+            {
+                Console.WriteLine("Stopping service...");
+                sc.Stop();
+                sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
+            }
         }
+        catch { }
     }
 
     static void StartServiceSafe(string name)
     {
-        using var sc = new ServiceController(name);
-        if (sc.Status == ServiceControllerStatus.Stopped)
+        try
         {
-            Console.WriteLine("Starting service...");
-            sc.Start();
-            sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(30));
+            using var sc = new ServiceController(name);
+            if (sc.Status == ServiceControllerStatus.Stopped)
+            {
+                Console.WriteLine("Starting service...");
+                sc.Start();
+                sc.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(30));
+            }
         }
+        catch { }
     }
 
     static void KillProcessByName(string name)
@@ -149,7 +163,7 @@ class Program
         {
             try
             {
-                Console.WriteLine($"Killing {p.ProcessName} (PID {p.Id})");
+                Console.WriteLine($"Killing {p.ProcessName} ({p.Id})");
                 p.Kill(true);
                 p.WaitForExit();
             }
@@ -157,25 +171,40 @@ class Program
         }
     }
 
-    // ================= PERMISSIONS =================
+    // ================= FILE / ACL =================
+
+    static void BackupDll(string dllPath)
+    {
+        string backupPath = Path.Combine(
+            Path.GetDirectoryName(dllPath)!,
+            "remoting_core_original.dll");
+
+        if (!File.Exists(backupPath))
+        {
+            File.Copy(dllPath, backupPath);
+            Console.WriteLine("Backup created.");
+        }
+        else
+        {
+            Console.WriteLine("Backup already exists.");
+        }
+    }
 
     static void GrantAdminsFullControl(string filePath)
     {
-        FileInfo fileInfo = new FileInfo(filePath);
-        FileSecurity security = fileInfo.GetAccessControl();
+        FileInfo fi = new FileInfo(filePath);
+        FileSecurity fs = fi.GetAccessControl();
 
         var adminSid = new SecurityIdentifier(
             WellKnownSidType.BuiltinAdministratorsSid, null);
 
-        security.SetOwner(adminSid);
-
-        security.AddAccessRule(new FileSystemAccessRule(
+        fs.SetOwner(adminSid);
+        fs.AddAccessRule(new FileSystemAccessRule(
             adminSid,
             FileSystemRights.FullControl,
             AccessControlType.Allow));
 
-        fileInfo.SetAccessControl(security);
-
+        fi.SetAccessControl(fs);
         Console.WriteLine("Temporary full control granted.");
     }
 
@@ -216,7 +245,22 @@ class Program
         return data;
     }
 
+    // ================= UTIL =================
+
+    static void Pause()
+    {
+        Console.WriteLine("\nPress any key to exit...");
+        Console.ReadKey(true);
+    }
+
     // ================= WIN32 =================
+
+    delegate bool EnumResLangProc(
+        IntPtr hModule,
+        IntPtr lpType,
+        IntPtr lpName,
+        ushort wLanguage,
+        IntPtr lParam);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern IntPtr BeginUpdateResource(string pFileName, bool bDeleteExistingResources);
@@ -250,13 +294,6 @@ class Program
 
     [DllImport("kernel32.dll")]
     static extern int SizeofResource(IntPtr hModule, IntPtr hResInfo);
-
-    delegate bool EnumResLangProc(
-        IntPtr hModule,
-        IntPtr lpType,
-        IntPtr lpName,
-        ushort wLanguage,
-        IntPtr lParam);
 
     [DllImport("kernel32.dll")]
     static extern bool EnumResourceLanguages(
